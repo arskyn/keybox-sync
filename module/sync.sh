@@ -16,6 +16,7 @@ UPSTREAM_CACHE="$STATE_DIR/upstream.env"
 STATE_FILE="$STATE_DIR/state.env"
 PIF_STATE_FILE="$STATE_DIR/pif_state.env"
 YAAP_KEYBOX_MIRROR="$STATE_DIR/yaap_keybox.xml"
+UNICA_KEYBOX_MIRROR="$STATE_DIR/unica_keybox.xml"
 LOG_FILE="$STATE_DIR/sync.log"
 LOCK_DIR="$STATE_DIR/sync.lock"
 TMP_DIR="$STATE_DIR/tmp.$$"
@@ -134,7 +135,7 @@ load_config() {
     val=$(printf '%s' "$val" | "$BB" sed 's/^[[:space:]]*//; s/[[:space:]]*$//; s/^"\(.*\)"$/\1/; s/^'\''\(.*\)'\''$/\1/')
     case "$key" in
       TARGET_ENGINE)
-        case "$val" in auto|teesim|tricky_store|both|yaap) TARGET_ENGINE="$val" ;; esac ;;
+        case "$val" in auto|teesim|tricky_store|both|yaap|unica) TARGET_ENGINE="$val" ;; esac ;;
       PIF_TARGET_ENGINE)
         case "$val" in auto|module|yaap) PIF_TARGET_ENGINE="$val" ;; esac ;;
       ROTATE_MODE)
@@ -311,6 +312,10 @@ detect_yaap_rom() {
   return 1
 }
 
+detect_unica_rom() {
+  [ "$(getprop persist.sys.unica.keybox 2>/dev/null || true)" = "true" ]
+}
+
 ACTIVE_ENGINE=""
 TARGETS=""
 
@@ -331,6 +336,9 @@ resolve_engine_and_targets() {
     yaap)
       ACTIVE_ENGINE="yaap"
       TARGETS="yaap:settings.secure" ;;
+    unica)
+      ACTIVE_ENGINE="unica"
+      TARGETS="unica:settings.secure" ;;
     auto)
       if has_active_teesim; then
         ACTIVE_ENGINE="teesim"
@@ -341,6 +349,9 @@ resolve_engine_and_targets() {
       elif detect_yaap_rom; then
         ACTIVE_ENGINE="yaap"
         TARGETS="yaap:settings.secure"
+      elif detect_unica_rom; then
+        ACTIVE_ENGINE="unica"
+        TARGETS="unica:settings.secure"
       elif [ -d "$TEESIM_DIR" ]; then
         ACTIVE_ENGINE="teesim"
         TARGETS="$TEESIM_DIR/keybox.xml"
@@ -609,6 +620,17 @@ validate_yaap_keybox_xml() {
   return 0
 }
 
+validate_unica_keybox_xml() {
+  _vuk="$1"
+  validate_keybox_xml "$_vuk" || return 1
+  "$BB" grep -qF -- '<NumberOfKeyboxes>1</NumberOfKeyboxes>' "$_vuk" || return 1
+  "$BB" grep -qiE '<Key[^>]*algorithm="ecdsa"' "$_vuk" || return 1
+  "$BB" grep -qiE '<Key[^>]*algorithm="rsa"' "$_vuk" || return 1
+  "$BB" grep -qiE '<PrivateKey[^>]*format="pem"' "$_vuk" || return 1
+  "$BB" grep -qiE '<Certificate[^>]*format="pem"' "$_vuk" || return 1
+  return 0
+}
+
 # ---- Emit clean self-signed RSA-2048 fallback <Key algorithm="rsa"> block for YAAP ----
 # YAAP KeyProviderManager.hasKeybox() strictly requires RSA.PRIV + RSA.CERT_1 to exist
 # even though Play Integrity attestation only uses ECDSA (and public RKP keyboxes are ECDSA-only).
@@ -781,6 +803,39 @@ yaap_settings_put() {
   fi
 }
 
+unica_settings_get() {
+  _usg_dst="$1"
+  _usg_ipc="$IPC_TMP_DIR/.kbsync_usget.$$"
+  rm -f "$_usg_dst" "$_usg_ipc"
+  : > "$_usg_ipc"
+  chmod 600 "$_usg_ipc" 2>/dev/null || true
+  chcon u:object_r:shell_data_file:s0 "$_usg_ipc" 2>/dev/null || true
+
+  _usg_rc=1
+  if command -v settings >/dev/null 2>&1; then
+    settings get secure unica_keybox_data </dev/null >"$_usg_ipc" 2>/dev/null && _usg_rc=0
+  elif command -v cmd >/dev/null 2>&1; then
+    cmd settings get secure unica_keybox_data </dev/null >"$_usg_ipc" 2>/dev/null && _usg_rc=0
+  fi
+
+  if [ "$_usg_rc" = "0" ]; then
+    cp -f "$_usg_ipc" "$_usg_dst"
+  fi
+  rm -f "$_usg_ipc"
+  return "$_usg_rc"
+}
+
+unica_settings_put() {
+  _usp_val="$1"
+  if command -v settings >/dev/null 2>&1; then
+    settings put secure unica_keybox_data "$_usp_val" </dev/null >/dev/null 2>&1
+  elif command -v cmd >/dev/null 2>&1; then
+    cmd settings put secure unica_keybox_data "$_usp_val" </dev/null >/dev/null 2>&1
+  else
+    return 1
+  fi
+}
+
 read_yaap_keybox() {
   _ryk_raw="$TMP_DIR/yaap_live.xml"
   rm -f "$_ryk_raw"
@@ -839,6 +894,76 @@ write_yaap_keybox() {
   mv -f "${YAAP_KEYBOX_MIRROR}.tmp" "$YAAP_KEYBOX_MIRROR"
   restart_gms_vending
   log "Installed keybox -> Settings.Secure.keybox_data (YAAP Native)"
+  return 0
+}
+
+read_unica_keybox() {
+  _ryk_raw="$TMP_DIR/unica_live.xml"
+  rm -f "$_ryk_raw"
+  if unica_settings_get "$_ryk_raw"; then
+    _ryk_head=$("$BB" head -n 1 "$_ryk_raw" 2>/dev/null | "$BB" tr -d '\r\n' || true)
+    if [ ! -s "$_ryk_raw" ] || [ "$_ryk_head" = "null" ]; then
+      rm -f "$UNICA_KEYBOX_MIRROR"
+      return 1
+    fi
+    _ryk_h1=$("$BB" sha256sum "$_ryk_raw" 2>/dev/null | "$BB" awk '{print $1}' || true)
+    _ryk_h2=""
+    [ -f "$UNICA_KEYBOX_MIRROR" ] && _ryk_h2=$("$BB" sha256sum "$UNICA_KEYBOX_MIRROR" 2>/dev/null | "$BB" awk '{print $1}' || true)
+    if [ -z "$_ryk_h1" ] || [ "$_ryk_h1" != "$_ryk_h2" ]; then
+      cp -f "$_ryk_raw" "${UNICA_KEYBOX_MIRROR}.tmp"
+      chmod 600 "${UNICA_KEYBOX_MIRROR}.tmp"
+      mv -f "${UNICA_KEYBOX_MIRROR}.tmp" "$UNICA_KEYBOX_MIRROR"
+    fi
+    return 0
+  fi
+  log "WARN: Could not query Settings.Secure.unica_keybox_data; falling back to local mirror if present"
+  [ -s "$UNICA_KEYBOX_MIRROR" ]
+}
+
+write_unica_keybox() {
+  _wuk_src="$1"
+
+  if ! validate_yaap_keybox_xml "$_wuk_src"; then
+    log "ERROR: Keybox failed Un1ca KeyProviderManager XML validation"
+    return 1
+  fi
+
+  if [ -f "$UNICA_KEYBOX_MIRROR" ] && [ ! -f "$STATE_DIR/keybox.xml.bak" ]; then
+    cp -f "$UNICA_KEYBOX_MIRROR" "$STATE_DIR/keybox.xml.bak"
+    chmod 600 "$STATE_DIR/keybox.xml.bak"
+  fi
+
+  _wuk_clean="$TMP_DIR/unica_put.xml"
+  prepare_yaap_keybox_xml "$_wuk_src" "$_wuk_clean"
+
+  if ! validate_unica_keybox_xml "$_wuk_clean"; then
+    log "ERROR: Keybox failed Un1ca KeyProviderManager XML validation"
+    return 1
+  fi
+
+  _wuk_xml=$(cat "$_wuk_clean")
+  unica_settings_put "$_wuk_xml" || {
+    log "ERROR: Failed to write Settings.Secure.unica_keybox_data"
+    return 1
+  }
+
+  _wuk_verify="$TMP_DIR/unica_verify.xml"
+  unica_settings_get "$_wuk_verify" || {
+    log "ERROR: Could not read back Settings.Secure.unica_keybox_data"
+    return 1
+  }
+
+  "$BB" grep -qF -- '<NumberOfKeyboxes>1</NumberOfKeyboxes>' "$_wuk_verify" || {
+    log "ERROR: Un1ca keybox read-back verification failed"
+    return 1
+  }
+
+  cp -f "$_wuk_clean" "${UNICA_KEYBOX_MIRROR}.tmp"
+  chmod 600 "${UNICA_KEYBOX_MIRROR}.tmp"
+  mv -f "${UNICA_KEYBOX_MIRROR}.tmp" "$UNICA_KEYBOX_MIRROR"
+
+  restart_gms_vending
+  log "Installed keybox -> Settings.Secure.unica_keybox_data (Un1ca Native)"
   return 0
 }
 
@@ -903,6 +1028,9 @@ install_keybox_file() {
   _ikf_targets="$2"
   if [ "$ACTIVE_ENGINE" = "yaap" ]; then
     write_yaap_keybox "$_ikf_src"
+    return $?
+  elif [ "$ACTIVE_ENGINE" = "unica" ]; then
+    write_unica_keybox "$_ikf_src"
     return $?
   fi
   for _dst in $_ikf_targets; do
@@ -970,6 +1098,9 @@ update_status_desc() {
     else
       update_desc "✅ [YAAP] $_usd_lbl (exp $_usd_exp_short) · $_usd_verb $NOW_HHMM"
     fi
+  elif [ "$ACTIVE_ENGINE" = "unica" ]; then
+    _usd_exp_short=$(fmt_md "$_usd_exp")
+    update_desc "✅ [UN1CA] $_usd_lbl (exp $_usd_exp_short) · $_usd_verb $NOW_HHMM"
   else
     update_desc "✅ $_usd_lbl (exp $(fmt_date "$_usd_exp")) · $_usd_verb $NOW_HHMM"
   fi
@@ -1045,8 +1176,8 @@ load_upstream_cache
 
 resolve_engine_and_targets
 if [ -z "$TARGETS" ]; then
-  log "ERROR: No TEESimulator, TrickyStore, or YAAP native keybox target detected"
-  update_desc "⚠️ No TEESimulator / TrickyStore / YAAP detected"
+  log "ERROR: No TEESimulator, TrickyStore, YAAP native or Un1ca native keybox target detected"
+  update_desc "⚠️ No TEESimulator / TrickyStore / YAAP / Un1ca detected"
   exit 1
 fi
 if [ "$ACTIVE_ENGINE" = "yaap" ]; then
@@ -1055,6 +1186,12 @@ if [ "$ACTIVE_ENGINE" = "yaap" ]; then
   fi
   read_yaap_keybox || true
   PRIMARY_TARGET="$YAAP_KEYBOX_MIRROR"
+elif [ "$ACTIVE_ENGINE" = "unica" ]; then
+  if has_active_teesim || has_active_tricky_store; then
+    log "WARN: TEESimulator/TrickyStore is active alongside Un1ca native keybox, disable one to avoid double-hook conflicts"
+  fi
+  read_unica_keybox || true
+  PRIMARY_TARGET="$UNICA_KEYBOX_MIRROR"
 else
   PRIMARY_TARGET=$(printf '%s' "$TARGETS" | "$BB" awk '{print $1}')
 fi
@@ -1090,7 +1227,8 @@ CUR_LOCAL_REASON=""
 
 if [ -f "$PRIMARY_TARGET" ] && \
    (([ "$ACTIVE_ENGINE" = "yaap" ] && validate_yaap_keybox_xml "$PRIMARY_TARGET") || \
-    ([ "$ACTIVE_ENGINE" != "yaap" ] && validate_keybox_xml "$PRIMARY_TARGET")); then
+    ([ "$ACTIVE_ENGINE" = "unica" ] && validate_unica_keybox_xml "$PRIMARY_TARGET") || \
+    ([ "$ACTIVE_ENGINE" != "yaap" &&  "$ACTIVE_ENGINE" != "unica" ] && validate_keybox_xml "$PRIMARY_TARGET")); then
   _cur_info=$(inspect_leaf_cert "$PRIMARY_TARGET" 2>/dev/null || echo "")
   if [ -n "$_cur_info" ]; then
     IFS='|' read -r CUR_SER CUR_BEFORE CUR_AFTER CUR_RKP CUR_ALL_SERS CUR_CHAIN_ISSUE << EOF
@@ -1151,6 +1289,9 @@ if [ -n "$CUSTOM_KEYBOX_URL" ]; then
   fi
   if [ "$ACTIVE_ENGINE" = "yaap" ] && ! validate_yaap_keybox_xml "$_dec"; then
     log "ERROR: Custom keybox does not meet YAAP KeyProviderManager XML requirements"
+    exit 1
+  elif [ "$ACTIVE_ENGINE" = "unica" ] && ! validate_unica_keybox_xml "$_dec"; then
+    log "ERROR: Custom keybox does not meet Un1ca KeyProviderManager XML requirements"
     exit 1
   fi
   _info=$(inspect_leaf_cert "$_dec" || echo "")
