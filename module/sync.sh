@@ -137,7 +137,7 @@ load_config() {
       TARGET_ENGINE)
         case "$val" in auto|teesim|tricky_store|both|yaap|unica) TARGET_ENGINE="$val" ;; esac ;;
       PIF_TARGET_ENGINE)
-        case "$val" in auto|module|yaap) PIF_TARGET_ENGINE="$val" ;; esac ;;
+        case "$val" in auto|module|yaap|unica) PIF_TARGET_ENGINE="$val" ;; esac ;;
       ROTATE_MODE)
         case "$val" in newest|always|healthy) ROTATE_MODE="$val" ;; esac ;;
       CRL_CHECK_INTERVAL)
@@ -1082,6 +1082,12 @@ read_pif_desc_tag() {
         echo "PIF: Overlay ($_pdt_md)"
       else
         echo "PIF: Overlay"
+      fi ;;
+    unica_native)
+      if [ -n "$_pdt_md" ]; then
+        echo "PIF: Un1ca ($_pdt_md)"
+      else
+        echo "PIF: Un1ca"
       fi ;;
   esac
 }

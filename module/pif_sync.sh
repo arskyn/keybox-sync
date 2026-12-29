@@ -74,7 +74,7 @@ if [ -f "$CONFIG_FILE" ]; then
       PIF_EXPIRY_MARGIN_DAYS)
         case "$val" in *[!0-9]*|"") ;; *) PIF_EXPIRY_MARGIN_DAYS="$val" ;; esac ;;
       PIF_TARGET_ENGINE)
-        case "$val" in auto|module|yaap) PIF_TARGET_ENGINE="$val" ;; esac ;;
+        case "$val" in auto|module|yaap|unica) PIF_TARGET_ENGINE="$val" ;; esac ;;
     esac
   done < "$CONFIG_FILE"
 fi
@@ -143,6 +143,113 @@ detect_yaap_rom() {
   [ -n "$YAAP_OVERLAY_APK" ] && [ -f "$YAAP_OVERLAY_APK" ] && return 0
   run_cmd_capture overlay list android | "$BB" grep -qF -- "android.yaap.certifiedprops.overlay" && return 0
   return 1
+}
+
+detect_unica_pif() {
+  [ "$(getprop persist.sys.unica.pif 2>/dev/null || true)" = "true" ]
+}
+
+# ---- Un1ca Native PIF property helpers ----
+CUR_UNICA_FP="" ; CUR_UNICA_MODEL="" ; CUR_UNICA_ID="" ; CUR_UNICA_SPL=""
+CUR_UNICA_SDK="" ; CUR_UNICA_DEV="" ; CUR_UNICA_BRAND="" ; CUR_UNICA_PRODUCT=""
+CUR_UNICA_INC="" ; CUR_UNICA_MANU="" ; CUR_UNICA_REL="" ; CUR_UNICA_VER=""
+
+read_unica_pif_props() {
+  CUR_UNICA_FP=$(getprop persist.sys.pif.fingerprint 2>/dev/null || true)
+  CUR_UNICA_MODEL=$(getprop persist.sys.pif.model 2>/dev/null || true)
+  CUR_UNICA_ID=$(getprop persist.sys.pif.id 2>/dev/null || true)
+  CUR_UNICA_SPL=$(getprop persist.sys.pif.security_patch 2>/dev/null || true)
+  CUR_UNICA_SDK=$(getprop persist.sys.pif.first_api_level 2>/dev/null || true)
+  CUR_UNICA_DEV=$(getprop persist.sys.pif.device 2>/dev/null || true)
+  CUR_UNICA_BRAND=$(getprop persist.sys.pif.brand 2>/dev/null || true)
+  CUR_UNICA_PRODUCT=$(getprop persist.sys.pif.product 2>/dev/null || true)
+  CUR_UNICA_INC=$(getprop persist.sys.pif.incremental 2>/dev/null || true)
+  CUR_UNICA_MANU=$(getprop persist.sys.pif.manufacturer 2>/dev/null || true)
+  CUR_UNICA_REL=$(getprop persist.sys.pif.release 2>/dev/null || true)
+  CUR_UNICA_VER=$(getprop persist.sys.pif.version 2>/dev/null || true)
+}
+
+set_unica_pif_prop() {
+  _sup_k="$1" _sup_v="$2"
+  setprop "$_sup_k" "$_sup_v" 2>/dev/null || true
+  _sup_got=$(getprop "$_sup_k" 2>/dev/null || true)
+  if [ "$_sup_got" != "$_sup_v" ]; then
+    command -v resetprop >/dev/null 2>&1 && \
+      resetprop -p "$_sup_k" "$_sup_v" 2>/dev/null || true
+  fi
+}
+
+apply_unica_pif_props() {
+  _aup_dev="$1" _aup_fp="$2" _aup_mod="$3" _aup_brand="$4" _aup_product="$5" \
+  _aup_sdk="$6" _aup_id="$7" _aup_inc="$8" _aup_rel="$9" _aup_spl="${10}" \
+  _aup_manu="${11}" _aup_ver="${12}"
+
+  set_unica_pif_prop persist.sys.pif.fingerprint     "$_aup_fp"
+  set_unica_pif_prop persist.sys.pif.model           "$_aup_mod"
+  set_unica_pif_prop persist.sys.pif.brand           "$_aup_brand"
+  set_unica_pif_prop persist.sys.pif.device          "$_aup_dev"
+  set_unica_pif_prop persist.sys.pif.product         "$_aup_product"
+  set_unica_pif_prop persist.sys.pif.first_api_level "$_aup_sdk"
+  set_unica_pif_prop persist.sys.pif.id              "$_aup_id"
+  set_unica_pif_prop persist.sys.pif.incremental     "$_aup_inc"
+  set_unica_pif_prop persist.sys.pif.release         "$_aup_rel"
+  set_unica_pif_prop persist.sys.pif.security_patch  "$_aup_spl"
+  set_unica_pif_prop persist.sys.pif.manufacturer    "$_aup_manu"
+  set_unica_pif_prop persist.sys.pif.version         "$_aup_ver"
+
+  _aup_got_fp=$(getprop persist.sys.pif.fingerprint 2>/dev/null || true)
+  _aup_got_spl=$(getprop persist.sys.pif.security_patch 2>/dev/null || true)
+  if [ "$_aup_got_fp" != "$_aup_fp" ] || [ "$_aup_got_spl" != "$_aup_spl" ]; then
+    log "ERROR: Un1ca PIF prop verification failed (fp=${_aup_got_fp:-empty}, spl=${_aup_got_spl:-empty})"
+    return 1
+  fi
+  restart_gms_vending
+  return 0
+}
+
+clear_unica_pif_props() {
+  for _cup_k in fingerprint model brand device product first_api_level \
+                id incremental release security_patch manufacturer version; do
+    _cup_p="persist.sys.pif.${_cup_k}"
+    if command -v resetprop >/dev/null 2>&1; then
+      resetprop -d "$_cup_p" 2>/dev/null || setprop "$_cup_p" "" 2>/dev/null || true
+    else
+      setprop "$_cup_p" "" 2>/dev/null || true
+    fi
+  done
+}
+
+save_pif_state_unica() {
+  _spu_release_ymd="${1:-unknown}"
+  _spu_expiry_ymd="${2:-unknown}"
+  cat > "${PIF_STATE_FILE}.tmp" << EOF
+PIF_BACKEND=unica_native
+PIF_MODEL=${CUR_UNICA_MODEL:-Pixel}
+PIF_ID=${CUR_UNICA_ID:-unknown}
+PIF_PATCH=${CUR_UNICA_SPL:-unknown}
+PIF_RELEASED=$_spu_release_ymd
+PIF_EXPIRY=$_spu_expiry_ymd
+PIF_FORMAT=unica_prop
+PIF_TARGET=persist.sys.pif.*
+PIF_ACTIVE_FP=${CUR_UNICA_FP:-}
+PIF_ACTIVE_SPL=${CUR_UNICA_SPL:-unknown}
+PIF_UNICA_DEVICE=${CUR_UNICA_DEV:-unknown}
+PIF_UNICA_FP=${CUR_UNICA_FP:-}
+PIF_UNICA_MODEL=${CUR_UNICA_MODEL:-Pixel}
+PIF_UNICA_ID=${CUR_UNICA_ID:-unknown}
+PIF_UNICA_SPL=${CUR_UNICA_SPL:-unknown}
+PIF_UNICA_SDK=${CUR_UNICA_SDK:-unknown}
+PIF_UNICA_RELEASED=$_spu_release_ymd
+PIF_UNICA_EXPIRY=$_spu_expiry_ymd
+PIF_UNICA_BRAND=${CUR_UNICA_BRAND:-unknown}
+PIF_UNICA_PRODUCT=${CUR_UNICA_PRODUCT:-unknown}
+PIF_UNICA_INCREMENTAL=${CUR_UNICA_INC:-unknown}
+PIF_UNICA_MANUFACTURER=${CUR_UNICA_MANU:-unknown}
+PIF_UNICA_VERSION=${CUR_UNICA_VER:-unknown}
+PIF_SYNCED=$("$BB" date '+%m-%d %H:%M')
+EOF
+  chmod 600 "${PIF_STATE_FILE}.tmp"
+  mv -f "${PIF_STATE_FILE}.tmp" "$PIF_STATE_FILE"
 }
 
 is_yaap_overlay_enabled() {
@@ -294,11 +401,17 @@ case "$PIF_TARGET_ENGINE" in
     if detect_yaap_rom; then
       PIF_BACKEND_TYPE="yaap"
     fi ;;
+  unica)
+    if detect_unica_pif; then 
+      PIF_BACKEND_TYPE="unica"
+    fi ;;
   auto|*)
     if detect_pif_module; then
       PIF_BACKEND_TYPE="module"
     elif detect_yaap_rom; then
       PIF_BACKEND_TYPE="yaap"
+    elif detect_unica_pif; then 
+      PIF_BACKEND_TYPE="unica"
     fi ;;
 esac
 
@@ -636,8 +749,16 @@ EOF
 
 # ---- Handle explicit --restore-builtin ----
 if [ "$RESTORE_BUILTIN" = "1" ]; then
+  if [ "$PIF_BACKEND_TYPE" = "unica" ] || detect_unica_pif; then
+    read_unica_pif_props
+    clear_unica_pif_props
+    CUR_UNICA_FP="" ; CUR_UNICA_MODEL="" ; CUR_UNICA_ID="" ; CUR_UNICA_SPL=""
+    save_pif_state_unica "unknown" "unknown"
+    log "Cleared Un1ca PIF custom properties; ROM will use its built-in defaults on next boot."
+    pif_done
+  fi
   if [ "$PIF_BACKEND_TYPE" != "yaap" ] && ! detect_yaap_rom; then
-    log "Not running on YAAP native PIF backend; nothing to restore."
+    log "Not running on YAAP or Un1ca native PIF backend; nothing to restore."
     pif_done
   fi
   disable_yaap_overlay 1
@@ -712,6 +833,32 @@ if [ "$PIF_BACKEND_TYPE" = "module" ]; then
       fi
       log "PIF fingerprint needs refresh (exp=${CUR_MOD_EXP:-unknown}, margin=$MARGIN_YMD)"
     fi
+  fi
+elif [ "$PIF_BACKEND_TYPE" = "unica" ]; then
+  read_unica_pif_props
+  CUR_UNICA_EXP_YMD="unknown"
+  CUR_UNICA_REL_YMD="unknown"
+  CUR_UNICA_REM_DAYS=-9999
+  if [ -n "$CUR_UNICA_SPL" ]; then
+    _cu_spl_ep=$(ymd_to_epoch "$CUR_UNICA_SPL")
+    if [ "$_cu_spl_ep" -gt 0 ]; then
+      _cu_exp_ep=$((_cu_spl_ep + 42 * 86400))
+      CUR_UNICA_EXP_YMD=$(epoch_to_ymd "$_cu_exp_ep")
+      CUR_UNICA_REM_DAYS=$(( (_cu_exp_ep - NOW_EPOCH) / 86400 ))
+    fi
+  fi
+  _cu_id_ymd=$(extract_id_ymd "$CUR_UNICA_ID")
+  [ -n "$_cu_id_ymd" ] && CUR_UNICA_REL_YMD="$_cu_id_ymd"
+
+  if [ "$FORCE" = "0" ]; then
+    if [ -n "$CUR_UNICA_FP" ] && [ "$CUR_UNICA_REM_DAYS" -gt "$PIF_EXPIRY_MARGIN_DAYS" ]; then
+      save_pif_state_unica "$CUR_UNICA_REL_YMD" "$CUR_UNICA_EXP_YMD"
+      log "Un1ca PIF is fresh ($CUR_UNICA_MODEL / $CUR_UNICA_ID, SPL=$CUR_UNICA_SPL, rem=${CUR_UNICA_REM_DAYS}d > margin ${PIF_EXPIRY_MARGIN_DAYS}d); skipping fetch."
+      pif_done
+    fi
+    log "Un1ca PIF needs refresh (cur=${CUR_UNICA_SPL:-none}, rem=${CUR_UNICA_REM_DAYS}d); fetching official Google Canary..."
+  else
+    log "Force PIF sync requested on Un1ca (cur=${CUR_UNICA_SPL:-none}); fetching official Google Canary with anti-downgrade guard..."
   fi
 else
   # ---- YAAP Native PIF Stage 1 & 2 (Built-in inspection + Anti-downgrade + Cache check) ----
@@ -997,6 +1144,40 @@ if [ "$PIF_BACKEND_TYPE" = "yaap" ]; then
   fi
   save_pif_state_yaap_overlay "$DEVICE" "$FINGERPRINT" "$MODEL" "$ID" "$SECURITY_PATCH" "$_yaap_sdk" "$CANARY_REL_DATE" "$CANARY_EXP_DATE"
   log "SUCCESS: Applied YAAP dynamic RRO overlay ($MODEL / $ID, SPL=$SECURITY_PATCH > built-in $BUILTIN_SPL, exp=$CANARY_EXP_DATE)"
+  pif_done
+fi
+
+# ---- Step 7C: Un1ca Native PIF Backend (persist.sys.pif.*) ----
+if [ "$PIF_BACKEND_TYPE" = "unica" ]; then
+  read_unica_pif_props
+
+  if [ "$FORCE" = "0" ] && [ -n "$CUR_UNICA_FP" ]; then
+    if ! is_pif_strictly_newer "$SECURITY_PATCH" "$ID" \
+                               "${CUR_UNICA_SPL:-0000-00-00}" \
+                               "${CUR_UNICA_ID:-0000}"; then
+      save_pif_state_unica "$CUR_UNICA_REL_YMD" "$CUR_UNICA_EXP_YMD"
+      log "Upstream Google Canary ($ID, SPL=$SECURITY_PATCH) is not newer than current Un1ca PIF ($CUR_UNICA_MODEL / $CUR_UNICA_ID, SPL=$CUR_UNICA_SPL); skipping rewrite."
+      pif_done
+    fi
+  fi
+
+  UNICA_VERSION=$(printf '%s' "$SECURITY_PATCH" | "$BB" tr -d '-')
+  [ -n "$UNICA_VERSION" ] || UNICA_VERSION=$("$BB" date -u +%Y%m%d)
+
+  if ! apply_unica_pif_props \
+      "$DEVICE" "$FINGERPRINT" "$MODEL" "google" "$PRODUCT" \
+      "$DEVICE_INITIAL_SDK_INT" "$ID" "$INCREMENTAL" "CANARY" \
+      "$SECURITY_PATCH" "Google" "$UNICA_VERSION"; then
+    log "ERROR: Failed to apply Un1ca PIF properties"
+    exit 1
+  fi
+
+  # Refresh CUR_* from what we just wrote so save_pif_state_unica reflects it
+  read_unica_pif_props
+  _cu_new_rel=$(extract_id_ymd "$ID")
+  [ -n "$_cu_new_rel" ] || _cu_new_rel="$CANARY_REL_DATE"
+  save_pif_state_unica "$_cu_new_rel" "$CANARY_EXP_DATE"
+  log "SUCCESS: Applied Un1ca PIF properties ($MODEL / $ID, SPL=$SECURITY_PATCH, exp=$CANARY_EXP_DATE; reboot may be required for ROM hook to pick up changes)"
   pif_done
 fi
 
