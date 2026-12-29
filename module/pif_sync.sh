@@ -179,6 +179,28 @@ set_unica_pif_prop() {
   fi
 }
 
+align_unica_spl() {
+  _aus_target="$1"   # the SECURITY_PATCH value being applied
+  [ -n "$_aus_target" ] || return 0
+
+  if command -v resetprop >/dev/null 2>&1; then
+    resetprop -n ro.build.version.security_patch "$_aus_target" 2>/dev/null || true
+    resetprop -n ro.vendor.build.security_patch "$_aus_target" 2>/dev/null || true
+  else
+    log "WARN: resetprop not found; cannot align ro.* security_patch"
+    return 1
+  fi
+
+  _aus_sys=$(getprop ro.build.version.security_patch 2>/dev/null || true)
+  _aus_ven=$(getprop ro.vendor.build.security_patch 2>/dev/null || true)
+  if [ "$_aus_sys" != "$_aus_target" ] || [ "$_aus_ven" != "$_aus_target" ]; then
+    log "WARN: SPL alignment read-back mismatch (sys=${_aus_sys:-?}, ven=${_aus_ven:-?}, want=${_aus_target})"
+    return 1
+  fi
+  log "Aligned ro.* security_patch -> $_aus_target"
+  return 0
+}
+
 apply_unica_pif_props() {
   _aup_dev="$1" _aup_fp="$2" _aup_mod="$3" _aup_brand="$4" _aup_product="$5" \
   _aup_sdk="$6" _aup_id="$7" _aup_inc="$8" _aup_rel="$9" _aup_spl="${10}" \
@@ -194,6 +216,7 @@ apply_unica_pif_props() {
   set_unica_pif_prop persist.sys.pif.incremental     "$_aup_inc"
   set_unica_pif_prop persist.sys.pif.release         "$_aup_rel"
   set_unica_pif_prop persist.sys.pif.security_patch  "$_aup_spl"
+  align_unica_spl                                    "$_aup_spl"
   set_unica_pif_prop persist.sys.pif.manufacturer    "$_aup_manu"
   set_unica_pif_prop persist.sys.pif.version         "$_aup_ver"
 
@@ -775,6 +798,12 @@ if [ "$FORCE" = "0" ] && [ "$AUTO_SYNC_PIF" != "1" ]; then
     parse_yaap_builtin_pif
     save_pif_state_yaap_builtin
     log "AUTO_SYNC_PIF=0: disabled YAAP dynamic overlay and restored ROM built-in fingerprint."
+  elif [ "$PIF_BACKEND_TYPE" = "unica" ] && [ "$MODE" = "boot" ]; then
+    read_unica_pif_props
+    if [ -n "$CUR_UNICA_SPL" ]; then
+      align_unica_spl "$CUR_UNICA_SPL" || true
+      restart_gms_vending
+    fi
   fi
   pif_done
 fi
@@ -854,6 +883,10 @@ elif [ "$PIF_BACKEND_TYPE" = "unica" ]; then
     if [ -n "$CUR_UNICA_FP" ] && [ "$CUR_UNICA_REM_DAYS" -gt "$PIF_EXPIRY_MARGIN_DAYS" ]; then
       save_pif_state_unica "$CUR_UNICA_REL_YMD" "$CUR_UNICA_EXP_YMD"
       log "Un1ca PIF is fresh ($CUR_UNICA_MODEL / $CUR_UNICA_ID, SPL=$CUR_UNICA_SPL, rem=${CUR_UNICA_REM_DAYS}d > margin ${PIF_EXPIRY_MARGIN_DAYS}d); skipping fetch."
+      if [ "$MODE" = "boot" ]; then
+        align_unica_spl "$CUR_UNICA_SPL" || true
+        restart_gms_vending
+      fi
       pif_done
     fi
     log "Un1ca PIF needs refresh (cur=${CUR_UNICA_SPL:-none}, rem=${CUR_UNICA_REM_DAYS}d); fetching official Google Canary..."
